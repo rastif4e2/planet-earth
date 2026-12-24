@@ -376,6 +376,7 @@ function nearestCity(lat, lon, maxDistKm) {
 }
 
 /* 30_texture.js — paint equirectangular diffuse / night-lights / coast textures on canvas. */
+const IS_PHONE = Math.min(window.innerWidth, window.innerHeight, screen.width, screen.height) <= 820 || (navigator.deviceMemory && navigator.deviceMemory <= 4);
 function lonLatToXY(lon, lat, w, h) { return [ (lon + 180) / 360 * w, (90 - lat) / 180 * h ]; }
 function seededRand(seed) {
   let a = seed >>> 0;
@@ -389,7 +390,14 @@ function gpuMaxTexture() {
   try {
     const c = document.createElement("canvas");
     const gl = c.getContext("webgl2") || c.getContext("webgl") || c.getContext("experimental-webgl");
-    if (gl) return gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    if (gl) {
+      const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+      const ext = gl.getExtension("WEBGL_lose_context");
+      if (ext) ext.loseContext();
+      c.width = c.height = 0;
+      return max;
+    }
+    c.width = c.height = 0;
   } catch (e) {}
   return 4096;
 }
@@ -452,7 +460,7 @@ function paintLandCanvas(w, h) {
   const rnd = seededRand(1234567);
   const scale = w / 8192;
   const tones = ["#6f9e58", "#8fbf6e", "#b9a06a", "#7a9e5e", "#dfe9ee", "#5d9352", "#cbb27a"];
-  for (let i = 0; i < 90000; i++) {
+  for (let i = 0; i < (IS_PHONE ? 12000 : 90000); i++) {
     const x = rnd() * w, y = rnd() * h;
     ctx.fillStyle = tones[(rnd() * tones.length) | 0];
     ctx.globalAlpha = 0.05 + rnd() * 0.09;
@@ -477,7 +485,7 @@ function paintLandCanvas(w, h) {
 }
 function makeTextures() {
   const maxTex = gpuMaxTexture();
-  let w = 8192, h = 4096;
+  let w = IS_PHONE ? 2048 : 4096, h = IS_PHONE ? 1024 : 2048;
   while (w > 2048 && (w > maxTex || h > maxTex)) { w /= 2; h /= 2; }
   const land = paintLandCanvas(w, h);
   const mask = document.createElement("canvas"); mask.width = w; mask.height = h;
@@ -491,7 +499,7 @@ function makeTextures() {
   og.addColorStop(0.72, "#0a3d82"); og.addColorStop(1, "#062a5e");
   dctx.fillStyle = og; dctx.fillRect(0, 0, w, h);
   const rnd = seededRand(987654);
-  for (let i = 0; i < 26000; i++) {
+  for (let i = 0; i < (IS_PHONE ? 5000 : 26000); i++) {
     dctx.fillStyle = rnd() < 0.5 ? "#0d4a92" : "#0a3870";
     dctx.globalAlpha = 0.06 + rnd() * 0.08;
     const sz = (2 + rnd() * 6) * (w / 8192);
@@ -501,6 +509,7 @@ function makeTextures() {
   /* land is already masked to coastlines by paintLandCanvas; its
      transparency lets the ocean gradient show through untouched. */
   dctx.drawImage(land, 0, 0);
+  land.width = land.height = 0;
   const night = document.createElement("canvas"); night.width = w; night.height = h;
   const nctx = ctx2d(night, "night texture");
   nctx.fillStyle = "#000000"; nctx.fillRect(0, 0, w, h);
@@ -584,6 +593,7 @@ function xformVec(m, v) {
 }
 const Globe = (function() {
   let gl, canvas, prog, texDiffuse, texNight, texCoast, texMask;
+  let contextLost = false, contextRestoredReloaded = false;
   let sphereBuf, sphereIdx, shellBuf, shellIdx, quadBuf;
   let sphereProg, shellProg, sphereL, shellL, starBuf, starIdx, sphereGeo, shellGeo, sunVec, texDiff, lineL, starL;
   let useUint32 = false, starBuf2 = null, starCount = 0;
@@ -695,8 +705,15 @@ const Globe = (function() {
   }
   function init(cnv, textures) {
     canvas = cnv;
-    try { gl = cnv.getContext("webgl", { antialias: true, alpha: false }) || cnv.getContext("experimental-webgl"); } catch (e) { gl = null; }
+    try { gl = cnv.getContext("webgl", { antialias: !IS_PHONE, alpha: false }) || cnv.getContext("experimental-webgl"); } catch (e) { gl = null; }
     if (!gl) throw new Error("WebGL is not available — this page needs a WebGL-capable browser and graphics card");
+    cnv.addEventListener("webglcontextlost", function (e) {
+      e.preventDefault();
+      contextLost = true;
+    });
+    cnv.addEventListener("webglcontextrestored", function () {
+      if (!contextRestoredReloaded) { contextRestoredReloaded = true; location.reload(); }
+    });
     useUint32 = !!gl.getExtension("OES_element_index_uint");
     sphereProg = makeProg(
       "attribute vec3 aPos; attribute vec3 aNorm; attribute vec2 aUV;" 
@@ -734,10 +751,10 @@ const Globe = (function() {
       "precision mediump float; varying float vTw; varying float vSeed;"
       + "void main() { float d = length(gl_PointCoord - 0.5); if (d > 0.5) discard; float a = smoothstep(0.5, 0.1, d) * vTw * 0.9; gl_FragColor = vec4(vec3(0.85, 0.9, 1.0), a); }");
     starL = locs(starProg, ["aPos", "aSeed", "uMV", "uProj", "uTime", "uSize"]);
-    texDiff = makeTexture(textures.diffuse);
-    texNight = makeTexture(textures.night);
-    texCoast = makeTexture(textures.coast);
-    texMask = makeTexture(textures.mask);
+    texDiff = makeTexture(textures.diffuse); textures.diffuse.width = textures.diffuse.height = 0;
+    texNight = makeTexture(textures.night); textures.night.width = textures.night.height = 0;
+    texCoast = makeTexture(textures.coast); textures.coast.width = textures.coast.height = 0;
+    texMask = makeTexture(textures.mask); textures.mask.width = textures.mask.height = 0;
     sphereGeo = buildSphere(180, 360, 1.0);
     shellGeo = buildSphere(64, 128, 1.16);
     buildLineLayers();
@@ -819,7 +836,7 @@ const Globe = (function() {
     sunVec = llToVec3(sp.subsolarLat, sp.subsolarLon, 1);
   }
   function render(now) {
-    if (!gl || !canvas || canvas.clientWidth < 10) return;
+    if (!gl || !canvas || contextLost || canvas.clientWidth < 10) return;
     resize();
     if (fly) stepFly(now);
     else if (dragVel.active) stepMomentum();
@@ -1127,16 +1144,19 @@ const Flat = (function () {
     applyHomeOffset();
   }
   function buildWorldCanvas() {
-    const w = 4096, h = 2048;
+    const w = IS_PHONE ? 2048 : 4096, h = IS_PHONE ? 1024 : 2048;
     const c = document.createElement("canvas"); c.width = w; c.height = h;
     const g = c.getContext("2d");
     const grad = g.createLinearGradient(0, 0, 0, h);
     grad.addColorStop(0, "#062a5e"); grad.addColorStop(0.25, "#0a3d82"); grad.addColorStop(0.5, "#1060b0"); grad.addColorStop(0.75, "#0a3d82"); grad.addColorStop(1, "#062a5e");
     g.fillStyle = grad; g.fillRect(0, 0, w, h);
-    g.drawImage(paintLandCanvas(w, h), 0, 0);
+    const land = paintLandCanvas(w, h);
+    g.drawImage(land, 0, 0);
+    land.width = land.height = 0;
     return c;
   }
   function drawWorld() {
+    if (!worldCanvas) worldCanvas = buildWorldCanvas();
     const w = canvas.clientWidth, h = canvas.clientHeight;
     ctx.save(); ctx.scale(canvas.width / w, canvas.height / h);
     const grad = ctx.createLinearGradient(0, 0, 0, h);
@@ -1403,7 +1423,7 @@ const Flat = (function () {
       canvas = cnv; ctx = canvas.getContext("2d");
       if (!ctx) throw new Error("Canvas 2D is not available, so the flat map cannot be drawn");
       labelLayer = document.getElementById("labels");
-      worldCanvas = buildWorldCanvas();
+      /* worldCanvas is built lazily, only when the flat map is first drawn. */
       computeBboxes();
       attachInput(); resize();
     },
@@ -1592,8 +1612,14 @@ function applyTime() {
   const off = Number(el("timeSlider").value) || 0;
   curTime = new Date(Date.now() + off * 60000);
   Globe.setTime(curTime); Flat.setTime(curTime);
-  el("clockText").textContent = curTime.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-  el("clockSub").textContent = off === 0 ? "Your computer clock" : "Offset " + fmtHours(Math.round(off / 60 * 10) / 10);
+  if (typeof IS_PHONE !== "undefined" && IS_PHONE) {
+    el("clockText").textContent = curTime.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+    el("clockSub").style.display = "none";
+  } else {
+    el("clockText").textContent = curTime.toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+    el("clockSub").style.display = "";
+    el("clockSub").textContent = off === 0 ? "Your computer clock" : "Offset " + fmtHours(Math.round(off / 60 * 10) / 10);
+  }
   const h = Math.floor(Math.abs(off) / 60), m = Math.abs(off) % 60;
   el("timeLabel").textContent = off === 0 ? "Now" : (off > 0 ? "+" : "-") + h + "h " + (m ? m + "m" : "");
   if (selectedInfo) fillDetail(selectedInfo);
@@ -1713,29 +1739,53 @@ function showStartupError(e) {
   try { el("errBox").classList.add("show"); } catch (_) {}
   try { el("errText").textContent = "Startup error: " + (e && e.message ? e.message : String(e)); } catch (_) {}
 }
-function boot() {
-  try {
-    const textures = makeTextures();
-    Globe.init(el("globeCanvas"), textures);
-    Flat.init(el("flatCanvas"));
-    Globe.onPick(function (hit) {
-      if (hit.type === "city") showDetail({ type: "city", place: hit.place });
-      else if (hit.type === "country") showDetail({ type: "country", country: hit.country });
-      else showDetail({ type: "custom", name: "Ocean", sub: "Open water", lat: hit.lat, lon: hit.lon });
+function deferUntilPainted(fn) {
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(function () {
+      if (typeof setTimeout === "function") setTimeout(fn, 30); else fn();
     });
-    Flat.onPick(function (hit) { if (hit.type === "city") showDetail({ type: "city", place: hit.place }); else showDetail({ type: "country", country: hit.country }); });
-    wireSearch(); wireControls(); wireInfo();
-    if (window.innerWidth <= 720) {
-      const sub = document.querySelector("#topbar p");
-      if (sub) sub.textContent = "Real data · drag to spin, pinch to zoom";
-    }
-    el("flatCanvas").style.display = "none";
-    applyTime();
-    Globe.renderLoop(); Flat.renderLoop();
-    el("loading").classList.remove("show");
-  } catch (e) {
-    showStartupError(e);
+  } else if (typeof setTimeout === "function") {
+    setTimeout(fn, 30);
+  } else {
+    fn();
   }
+}
+function boot() {
+  deferUntilPainted(function () {
+    try {
+      const textures = makeTextures();
+      Globe.init(el("globeCanvas"), textures);
+      Flat.init(el("flatCanvas"));
+      Globe.onPick(function (hit) {
+        if (hit.type === "city") showDetail({ type: "city", place: hit.place });
+        else if (hit.type === "country") showDetail({ type: "country", country: hit.country });
+        else showDetail({ type: "custom", name: "Ocean", sub: "Open water", lat: hit.lat, lon: hit.lon });
+      });
+      Flat.onPick(function (hit) { if (hit.type === "city") showDetail({ type: "city", place: hit.place }); else showDetail({ type: "country", country: hit.country }); });
+      wireSearch(); wireControls(); wireInfo();
+      if (typeof window !== "undefined" && window.innerWidth <= 720) {
+        const sub = document.querySelector("#topbar p");
+        if (sub) sub.textContent = "Real data · drag to spin, pinch to zoom";
+      }
+      el("flatCanvas").style.display = "none";
+      applyTime();
+      Globe.renderLoop(); Flat.renderLoop();
+      el("loading").classList.remove("show");
+    } catch (e) {
+      showStartupError(e);
+      if (e && /WebGL/.test(e.message || String(e))) {
+        try {
+          Flat.init(el("flatCanvas"));
+          mode = "flat";
+          el("globeCanvas").style.display = "none";
+          el("flatCanvas").style.display = "block";
+          el("btnMode").style.display = "none";
+          Flat.renderLoop();
+          el("loading").classList.remove("show");
+        } catch (_) {}
+      }
+    }
+  });
 }
 // If anything else throws while the loading screen is still up (e.g. a first
 // render tick), still take the loading screen away and say what went wrong.
